@@ -110,6 +110,8 @@ Detect critical inconsistencies between documentation and actual codebase that c
 
 GitHub repository management commands.
 
+The commands that take a repository path also accept a GitHub repository, which cocode clones into `~/.cocode/cache/repos/`. For a private repository it authenticates with `GITHUB_PAT`, or with the GitHub CLI's token when that variable is unset. The token reaches git only through a credential helper that cocode configures for `https://github.com` on each `git` command, with `git -c`, and which reads the token from an environment variable: the command line names that variable, and the token never appears in the clone URL, in the command line of the `git` process, in an error message or in the clone's `.git/config`. Git asks for it only when GitHub requires authentication, so a public repository still clones with an expired token, and during these commands your own credential helpers are not consulted for `github.com`, so a rejected token cannot make git erase a login you saved. When cocode has a token, a rule of yours that rewrites GitHub URLs, such as one sending them over SSH, does not apply to the repository it clones; without a token, your git configuration applies unchanged. Git never prompts during these commands, on the terminal or through an askpass program. Earlier cocode versions stored the token in the origin URL of every cached clone: cocode now removes it from every clone in the cache the first time it reaches the cache, but if you used a token with an earlier version, rotate it.
+
 ### github auth
 
 Check GitHub authentication status.
