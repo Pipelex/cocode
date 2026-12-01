@@ -239,7 +239,7 @@ gha-tests: env
 local-test: env
 	$(call PRINT_TITLE,"Running the tests CI skips")
 	@echo "• Running agent-test's selection marked gha_disabled, without inference (a test lacking its credential skips)"
-	$(VENV_PYTEST) --disable-inference --quiet -rs -o log_level=WARNING --tb=short -m $(LOCAL_PYTEST_MARKERS) || [ $$? = 5 ]
+	GIT_TERMINAL_PROMPT=0 $(VENV_PYTEST) --disable-inference --quiet -o log_level=WARNING --tb=short -m $(LOCAL_PYTEST_MARKERS) || [ $$? = 5 ]
 
 run-all-tests: env
 	$(call PRINT_TITLE,"Running all unit tests")
