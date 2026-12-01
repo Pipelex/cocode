@@ -40,4 +40,4 @@ make t TEST=TestClassName   # boots Pipelex with inference, so it needs OPENAI_A
 
 The default marker filter in `pyproject.toml` deselects every inference test, so a `dry_runnable` one runs only when `-m` selects it, as the second line does.
 
-The tests marked `gha_disabled` (the GitHub integration tests in `tests/integration/test_github_integration.py` and `tests/integration/test_github_wrapper_integration.py`) never run in CI. Whoever changes the code they cover runs them as a focused local run, for example `.venv/bin/pytest -x -q -m gha_disabled tests/integration/test_github_integration.py`.
+The tests marked `gha_disabled` (the GitHub integration tests in `tests/integration/test_github_integration.py` and `tests/integration/test_github_wrapper_integration.py`) never run in CI. Whoever changes the code they cover runs them as a focused local run, for example `.venv/bin/pytest --disable-inference -x -q -m gha_disabled tests/integration/test_github_integration.py`.

@@ -22,7 +22,7 @@ UV_MIN_VERSION = $(shell grep -m1 'required-version' pyproject.toml | sed -E 's/
 
 # The local selection: a test needing inference, an LLM, image generation or extraction runs only when it is also
 # dry_runnable, and the output-writing and hosted-API tests never run.
-USUAL_PYTEST_MARKER_EXPR := (dry_runnable or not (inference or llm or imgg or extract)) and not (needs_output or pipelex_api)
+USUAL_PYTEST_MARKER_EXPR := (dry_runnable or not (inference or llm or img_gen or extract)) and not (needs_output or pipelex_api)
 USUAL_PYTEST_MARKERS := "$(USUAL_PYTEST_MARKER_EXPR)"
 # CI's selection is the local one without the tests marked gha_disabled, which CI cannot run: each stays a focused
 # local run for whoever changes the code it covers.
