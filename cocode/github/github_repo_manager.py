@@ -2,7 +2,6 @@
 GitHub repository manager for cloning and caching repositories.
 """
 
-import base64
 import os
 import re
 import shutil
@@ -16,6 +15,11 @@ from pipelex import log
 from pipelex.system.environment import get_optional_env
 
 from .github_wrapper import GithubWrapper
+
+# The credential helper cocode gives git for https://github.com. It answers `get` with the token held in
+# COCODE_GITHUB_TOKEN, so the token never appears in argv or in a stored git configuration.
+_GITHUB_CREDENTIAL_HELPER_KEY = "credential.https://github.com.helper"
+_GITHUB_CREDENTIAL_HELPER = '!f() { test "$1" = get && echo username=x-access-token && echo "password=$COCODE_GITHUB_TOKEN"; }; f'
 
 
 class GitHubRepoManagerError(Exception):
@@ -174,17 +178,25 @@ class GitHubRepoManager:
         """
         Build the environment for a git command that talks to GitHub.
 
-        When a token is available, it is handed to git as an `Authorization` header scoped to
-        `https://github.com/`, through the `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`
-        variables, so it appears neither in the command's argv nor in any stored git configuration.
-        Any `GIT_CONFIG_*` entries already in the environment are kept. Git never prompts for
-        credentials, so a missing or rejected token fails the command instead of hanging it.
+        When a token is available, it reaches git through a credential helper configured for
+        `https://github.com` alone, which reads the token from the `COCODE_GITHUB_TOKEN` variable.
+        The helper is configured through the `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`
+        variables, after any such entries already in the environment, so the token appears neither in
+        the command's argv nor in any stored git configuration. An empty helper entry comes first, which
+        keeps the user's own credential helpers out of these commands: a rejected token cannot make git
+        erase a login they saved. Git asks for credentials only when GitHub requires them, so a public
+        repository still clones when the token is stale.
+
+        Git never prompts, neither on the terminal nor through an askpass program, so a missing or
+        rejected token fails the command instead of hanging it.
 
         Returns:
             The environment to pass to `subprocess.run`
         """
         env = dict(os.environ)
         env["GIT_TERMINAL_PROMPT"] = "0"
+        # An empty GIT_ASKPASS also stops git from falling back to core.askPass and SSH_ASKPASS
+        env["GIT_ASKPASS"] = ""
 
         token = self._get_github_token()
         if not token:
@@ -194,10 +206,15 @@ class GitHubRepoManager:
             index = int(env.get("GIT_CONFIG_COUNT", "0"))
         except ValueError:
             index = 0
-        credentials = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-        env[f"GIT_CONFIG_KEY_{index}"] = "http.https://github.com/.extraHeader"
-        env[f"GIT_CONFIG_VALUE_{index}"] = f"Authorization: Basic {credentials}"
-        env["GIT_CONFIG_COUNT"] = str(index + 1)
+        env["COCODE_GITHUB_TOKEN"] = token
+        entries = [
+            (_GITHUB_CREDENTIAL_HELPER_KEY, ""),
+            (_GITHUB_CREDENTIAL_HELPER_KEY, _GITHUB_CREDENTIAL_HELPER),
+        ]
+        for offset, (key, value) in enumerate(entries):
+            env[f"GIT_CONFIG_KEY_{index + offset}"] = key
+            env[f"GIT_CONFIG_VALUE_{index + offset}"] = value
+        env["GIT_CONFIG_COUNT"] = str(index + len(entries))
         return env
 
     def _clone_repository(self, owner: str, repo: str, branch: Optional[str], cache_path: Path, shallow: bool = True) -> None:
