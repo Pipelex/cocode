@@ -20,7 +20,13 @@ VENV_MKDOCS := $(VIRTUAL_ENV)/bin/mkdocs
 
 UV_MIN_VERSION = $(shell grep -m1 'required-version' pyproject.toml | sed -E 's/.*= *"([^<>=, ]+).*/\1/')
 
-USUAL_PYTEST_MARKERS := "(dry_runnable or not (inference or llm or imgg or extract)) and not (needs_output or pipelex_api)"
+# The local selection: a test needing inference, an LLM, image generation or extraction runs only when it is also
+# dry_runnable, and the output-writing and hosted-API tests never run.
+USUAL_PYTEST_MARKER_EXPR := (dry_runnable or not (inference or llm or imgg or extract)) and not (needs_output or pipelex_api)
+USUAL_PYTEST_MARKERS := "$(USUAL_PYTEST_MARKER_EXPR)"
+# CI's selection is the local one without the tests marked gha_disabled, which CI cannot run: each stays a focused
+# local run for whoever changes the code it covers.
+GHA_PYTEST_MARKERS := "($(USUAL_PYTEST_MARKER_EXPR)) and not gha_disabled"
 
 define PRINT_TITLE
     $(eval PROJECT_PART := [$(PROJECT_NAME)])
@@ -69,7 +75,7 @@ make merge-check-pyright	  - Run pyright merge check without updating files
 
 make v                        - Shorthand -> validate
 make codex-tests              - Run tests for Codex (exit on first failure) (no inference, no codex_disabled)
-make gha-tests		          - Run tests for github actions (exit on first failure) (no inference, no gha_disabled)
+make gha-tests                - Run the CI tests: agent-test's selection without inference, minus gha_disabled (exit on first failure)
 make test                     - Run unit tests, booting Pipelex with inference (needs OPENAI_API_KEY, calls no model)
 make agent-test               - Run unit tests without inference, silent on success, output on failure (for AI agents)
 make test-with-prints         - Run tests with prints, booting Pipelex with inference like make test
@@ -225,8 +231,8 @@ codex-tests: env
 
 gha-tests: env
 	$(call PRINT_TITLE,"Unit testing for github actions")
-	@echo "• Running unit tests for github actions (excluding inference and gha_disabled)"
-	$(VENV_PYTEST) --disable-inference --exitfirst --quiet -m "not inference and not gha_disabled" || [ $$? = 5 ]
+	@echo "• Running unit tests for github actions (dry-running the dry_runnable inference tests, excluding gha_disabled)"
+	$(VENV_PYTEST) --disable-inference --exitfirst --quiet -m $(GHA_PYTEST_MARKERS) || [ $$? = 5 ]
 
 run-all-tests: env
 	$(call PRINT_TITLE,"Running all unit tests")
