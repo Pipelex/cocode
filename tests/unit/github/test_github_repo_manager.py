@@ -2,7 +2,9 @@
 Unit tests for GitHub repository manager functionality.
 """
 
+import base64
 import os
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -139,6 +141,23 @@ class TestGitHubRepoManager:
             assert "clone" in args
             assert "--depth=1" in args
 
+    def test_clone_repository_keeps_token_out_of_argv(self, mocker: MockerFixture) -> None:
+        """The token reaches git through the environment, never through the command line."""
+        mocker.patch("cocode.github.github_repo_manager.get_optional_env", return_value="SECRET_TOKEN")
+        mock_run = mocker.patch("subprocess.run")
+        mock_run.return_value = mocker.MagicMock(returncode=0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manager = GitHubRepoManager(cache_dir=temp_dir)
+            manager._clone_repository("owner", "repo", None, Path(temp_dir) / "test_repo")  # pyright: ignore[reportPrivateUsage]
+
+        args = mock_run.call_args[0][0]
+        assert not any("SECRET_TOKEN" in arg for arg in args)
+        assert "https://github.com/owner/repo.git" in args
+        env = mock_run.call_args.kwargs["env"]
+        expected = base64.b64encode(b"x-access-token:SECRET_TOKEN").decode()
+        assert env["GIT_CONFIG_VALUE_0"] == f"Authorization: Basic {expected}"
+
     def test_clone_repository_failure(self, mocker: MockerFixture, suppress_error_logs: None) -> None:
         """Test repository cloning failure handling."""
         from subprocess import CalledProcessError
@@ -155,44 +174,99 @@ class TestGitHubRepoManager:
             with pytest.raises(GitHubRepoManagerError):
                 manager._clone_repository("owner", "repo", None, cache_path)  # pyright: ignore[reportPrivateUsage]
 
-    def test_get_clone_url_with_token(self, mocker: MockerFixture) -> None:
-        """Test clone URL generation with authentication token."""
-        mock_get_env = mocker.patch("cocode.github.github_repo_manager.get_optional_env")
-        mock_get_env.return_value = "test_token"
+    def test_clone_repository_failure_does_not_show_token(self, mocker: MockerFixture, suppress_error_logs: None) -> None:
+        """A failed clone's error and the error it chains carry no token."""
+        mocker.patch("cocode.github.github_repo_manager.get_optional_env", return_value="SECRET_TOKEN")
+        real_run = subprocess.run
 
-        manager = GitHubRepoManager()
-        clone_url = manager._get_clone_url("owner", "repo")  # pyright: ignore[reportPrivateUsage]  # pyright: ignore[reportPrivateUsage]
+        def failing_git(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            # Run a command that fails the way git does, with the argv git would have received
+            return real_run(["false", *cmd[1:]], capture_output=True, text=True, check=True)
 
-        assert clone_url == "https://test_token@github.com/owner/repo.git"
+        mocker.patch("subprocess.run", side_effect=failing_git)
 
-    def test_get_clone_url_with_gh_cli(self, mocker: MockerFixture) -> None:
-        """Test clone URL generation using GitHub CLI."""
-        mock_get_env = mocker.patch("cocode.github.github_repo_manager.get_optional_env")
-        mock_get_env.return_value = None
-        mock_run = mocker.patch("subprocess.run")
-        mock_run.return_value = mocker.MagicMock(stdout="cli_token\n", returncode=0)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manager = GitHubRepoManager(cache_dir=temp_dir)
+            with pytest.raises(GitHubRepoManagerError) as exc_info:
+                manager._clone_repository("owner", "repo", None, Path(temp_dir) / "test_repo")  # pyright: ignore[reportPrivateUsage]
 
-        manager = GitHubRepoManager()
-        clone_url = manager._get_clone_url("owner", "repo")  # pyright: ignore[reportPrivateUsage]
+        assert "SECRET_TOKEN" not in str(exc_info.value)
+        assert "SECRET_TOKEN" not in str(exc_info.value.__cause__)
 
-        assert clone_url == "https://cli_token@github.com/owner/repo.git"
+    def test_get_clone_url_never_carries_token(self, mocker: MockerFixture) -> None:
+        """The clone URL is public whether or not a token is available."""
+        mocker.patch("cocode.github.github_repo_manager.get_optional_env", return_value="test_token")
 
-    def test_get_clone_url_no_auth(self, mocker: MockerFixture) -> None:
-        """Test clone URL generation without authentication."""
-        from subprocess import CalledProcessError
-
-        mock_get_env = mocker.patch("cocode.github.github_repo_manager.get_optional_env")
-        mock_get_env.return_value = None
-        mock_run = mocker.patch("subprocess.run")
-        mock_run.side_effect = CalledProcessError(1, "gh")
-
-        manager = GitHubRepoManager()
-        clone_url = manager._get_clone_url("owner", "repo")  # pyright: ignore[reportPrivateUsage]
+        clone_url = GitHubRepoManager._get_clone_url("owner", "repo")  # pyright: ignore[reportPrivateUsage]
 
         assert clone_url == "https://github.com/owner/repo.git"
 
+    def test_get_github_token_from_env(self, mocker: MockerFixture) -> None:
+        """GITHUB_PAT wins over the GitHub CLI."""
+        mocker.patch("cocode.github.github_repo_manager.get_optional_env", return_value="test_token")
+        mock_run = mocker.patch("subprocess.run")
+
+        assert GitHubRepoManager._get_github_token() == "test_token"  # pyright: ignore[reportPrivateUsage]
+        mock_run.assert_not_called()
+
+    def test_get_github_token_with_gh_cli(self, mocker: MockerFixture) -> None:
+        """Without GITHUB_PAT, the token comes from the GitHub CLI."""
+        mocker.patch("cocode.github.github_repo_manager.get_optional_env", return_value=None)
+        mock_run = mocker.patch("subprocess.run")
+        mock_run.return_value = mocker.MagicMock(stdout="cli_token\n", returncode=0)
+
+        assert GitHubRepoManager._get_github_token() == "cli_token"  # pyright: ignore[reportPrivateUsage]
+
+    def test_get_github_token_no_auth(self, mocker: MockerFixture) -> None:
+        """Without GITHUB_PAT or a signed-in GitHub CLI, there is no token."""
+        from subprocess import CalledProcessError
+
+        mocker.patch("cocode.github.github_repo_manager.get_optional_env", return_value=None)
+        mocker.patch("subprocess.run", side_effect=CalledProcessError(1, "gh"))
+
+        assert GitHubRepoManager._get_github_token() is None  # pyright: ignore[reportPrivateUsage]
+
+    def test_git_env_without_token(self, mocker: MockerFixture) -> None:
+        """Without a token, git gets no header and is told never to prompt."""
+        mocker.patch.object(GitHubRepoManager, "_get_github_token", return_value=None)
+        mocker.patch.dict(os.environ, {}, clear=False)
+        os.environ.pop("GIT_CONFIG_COUNT", None)
+
+        env = GitHubRepoManager()._git_env()  # pyright: ignore[reportPrivateUsage]
+
+        assert env["GIT_TERMINAL_PROMPT"] == "0"
+        assert "GIT_CONFIG_COUNT" not in env
+
+    def test_git_env_appends_to_existing_git_config_entries(self, mocker: MockerFixture) -> None:
+        """GIT_CONFIG_* entries already in the environment are kept, and the header is added after them."""
+        mocker.patch.object(GitHubRepoManager, "_get_github_token", return_value="test_token")
+        mocker.patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.quotePath", "GIT_CONFIG_VALUE_0": "false"})
+
+        env = GitHubRepoManager()._git_env()  # pyright: ignore[reportPrivateUsage]
+
+        assert env["GIT_CONFIG_COUNT"] == "2"
+        assert env["GIT_CONFIG_KEY_0"] == "core.quotePath"
+        assert env["GIT_CONFIG_KEY_1"] == "http.https://github.com/.extraHeader"
+
+    def test_git_env_is_read_by_git(self, mocker: MockerFixture) -> None:
+        """The installed git reads the header from the environment, scoped to github.com."""
+        mocker.patch.object(GitHubRepoManager, "_get_github_token", return_value="test_token")
+
+        env = GitHubRepoManager()._git_env()  # pyright: ignore[reportPrivateUsage]
+        result = subprocess.run(
+            ["git", "config", "--get-urlmatch", "http.extraHeader", "https://github.com/owner/repo.git"],
+            capture_output=True,
+            text=True,
+            check=True,
+            env=env,
+        )
+
+        expected = base64.b64encode(b"x-access-token:test_token").decode()
+        assert result.stdout.strip() == f"Authorization: Basic {expected}"
+
     def test_update_repository_success(self, mocker: MockerFixture) -> None:
         """Test successful repository update."""
+        mocker.patch.object(GitHubRepoManager, "_get_github_token", return_value=None)
         mock_run = mocker.patch("subprocess.run")
         mock_run.return_value = mocker.MagicMock(returncode=0)
 
@@ -201,15 +275,50 @@ class TestGitHubRepoManager:
             cache_path = Path(temp_dir) / "test_repo"
             cache_path.mkdir()
 
-            manager._update_repository(cache_path)  # pyright: ignore[reportPrivateUsage]
+            manager._update_repository("owner", "repo", cache_path)  # pyright: ignore[reportPrivateUsage]
 
-            # Verify git commands were called
-            assert mock_run.call_count == 2  # fetch and pull
+            # Verify git commands were called: set-url, fetch and pull
+            commands = [call[0][0] for call in mock_run.call_args_list]
+            assert commands == [
+                ["git", "remote", "set-url", "origin", "https://github.com/owner/repo.git"],
+                ["git", "fetch", "origin"],
+                ["git", "pull"],
+            ]
+
+    def test_update_repository_scrubs_token_from_legacy_clone(self, mocker: MockerFixture) -> None:
+        """A cached clone whose origin URL carries a token, as older versions stored it, loses it on update."""
+        mocker.patch.object(GitHubRepoManager, "_get_github_token", return_value=None)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manager = GitHubRepoManager(cache_dir=temp_dir)
+            cache_path = Path(temp_dir) / "owner_repo"
+            subprocess.run(["git", "init", "-q", str(cache_path)], check=True)
+            subprocess.run(
+                ["git", "remote", "add", "origin", "https://LEGACY_TOKEN@github.com/owner/repo.git"],
+                cwd=cache_path,
+                check=True,
+            )
+            real_run = subprocess.run
+
+            def run_locally(cmd: list[str], **kwargs: object) -> object:
+                # Let the local set-url run, stop the network commands
+                if cmd[:3] == ["git", "remote", "set-url"]:
+                    return real_run(cmd, cwd=cache_path, capture_output=True, text=True, check=True)
+                return mocker.MagicMock(returncode=0)
+
+            mocker.patch("subprocess.run", side_effect=run_locally)
+
+            manager._update_repository("owner", "repo", cache_path)  # pyright: ignore[reportPrivateUsage]
+
+            config = (cache_path / ".git" / "config").read_text()
+            assert "LEGACY_TOKEN" not in config
+            assert "url = https://github.com/owner/repo.git" in config
 
     def test_update_repository_failure(self, mocker: MockerFixture, suppress_error_logs: None) -> None:
         """Test repository update failure handling."""
         from subprocess import CalledProcessError
 
+        mocker.patch.object(GitHubRepoManager, "_get_github_token", return_value=None)
         mock_run = mocker.patch("subprocess.run")
         mock_run.side_effect = CalledProcessError(1, "git", stderr="Update failed")
 
@@ -219,7 +328,7 @@ class TestGitHubRepoManager:
             cache_path.mkdir()
 
             with pytest.raises(GitHubRepoManagerError):
-                manager._update_repository(cache_path)  # pyright: ignore[reportPrivateUsage]
+                manager._update_repository("owner", "repo", cache_path)  # pyright: ignore[reportPrivateUsage]
 
     def test_list_cached_repos(self):
         """Test listing cached repositories."""

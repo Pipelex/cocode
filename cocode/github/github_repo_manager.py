@@ -2,12 +2,14 @@
 GitHub repository manager for cloning and caching repositories.
 """
 
+import base64
+import os
 import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from pipelex import log
@@ -132,33 +134,71 @@ class GitHubRepoManager:
         """Get the cache path for a repository."""
         return self.cache_dir / f"{owner}_{repo}"
 
-    def _get_clone_url(self, owner: str, repo: str) -> str:
+    @staticmethod
+    def _get_github_token() -> Optional[str]:
         """
-        Get the appropriate clone URL based on available authentication.
+        Get a GitHub token from `GITHUB_PAT` or, failing that, from the GitHub CLI.
+
+        Returns:
+            The token, or None when neither source provides one
+        """
+        token = get_optional_env("GITHUB_PAT")
+        if token:
+            return token
+
+        try:
+            result = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, check=True)
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            return None
+        return result.stdout.strip() or None
+
+    @staticmethod
+    def _get_clone_url(owner: str, repo: str) -> str:
+        """
+        Get the clone URL of a repository.
+
+        The URL never carries credentials, because git stores the clone URL in the clone's
+        `.git/config` and a failed command shows its argv. Authentication goes through the
+        environment built by `_git_env` instead.
 
         Args:
             owner: Repository owner
             repo: Repository name
 
         Returns:
-            Clone URL (HTTPS with token if available, otherwise HTTPS public)
+            The public HTTPS clone URL
         """
-        # Try to get GitHub token for private repos
-        token = get_optional_env("GITHUB_PAT")
+        return f"https://github.com/{owner}/{repo}.git"
 
+    def _git_env(self) -> Dict[str, str]:
+        """
+        Build the environment for a git command that talks to GitHub.
+
+        When a token is available, it is handed to git as an `Authorization` header scoped to
+        `https://github.com/`, through the `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`
+        variables, so it appears neither in the command's argv nor in any stored git configuration.
+        Any `GIT_CONFIG_*` entries already in the environment are kept. Git never prompts for
+        credentials, so a missing or rejected token fails the command instead of hanging it.
+
+        Returns:
+            The environment to pass to `subprocess.run`
+        """
+        env = dict(os.environ)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+
+        token = self._get_github_token()
         if not token:
-            try:
-                # Try GitHub CLI
-                result = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, check=True)
-                token = result.stdout.strip()
-            except (subprocess.CalledProcessError, FileNotFoundError):
-                # No authentication available, use public HTTPS
-                pass
+            return env
 
-        if token:
-            return f"https://{token}@github.com/{owner}/{repo}.git"
-        else:
-            return f"https://github.com/{owner}/{repo}.git"
+        try:
+            index = int(env.get("GIT_CONFIG_COUNT", "0"))
+        except ValueError:
+            index = 0
+        credentials = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        env[f"GIT_CONFIG_KEY_{index}"] = "http.https://github.com/.extraHeader"
+        env[f"GIT_CONFIG_VALUE_{index}"] = f"Authorization: Basic {credentials}"
+        env["GIT_CONFIG_COUNT"] = str(index + 1)
+        return env
 
     def _clone_repository(self, owner: str, repo: str, branch: Optional[str], cache_path: Path, shallow: bool = True) -> None:
         """
@@ -175,6 +215,7 @@ class GitHubRepoManager:
             GitHubRepoManagerError: If cloning fails
         """
         clone_url = self._get_clone_url(owner, repo)
+        env = self._git_env()
 
         # Prepare git clone command
         cmd = ["git", "clone"]
@@ -190,7 +231,7 @@ class GitHubRepoManager:
         log.info(f"Cloning {owner}/{repo} to {cache_path}")
 
         try:
-            subprocess.run(cmd, capture_output=True, text=True, check=True, cwd=self.cache_dir)
+            subprocess.run(cmd, capture_output=True, text=True, check=True, cwd=self.cache_dir, env=env)
             log.info(f"Successfully cloned {owner}/{repo}")
         except subprocess.CalledProcessError as exc:
             error_msg = f"Failed to clone {owner}/{repo}: {exc.stderr}"
@@ -200,11 +241,16 @@ class GitHubRepoManager:
                 shutil.rmtree(cache_path)
             raise GitHubRepoManagerError(error_msg) from exc
 
-    def _update_repository(self, cache_path: Path, branch: Optional[str] = None) -> None:
+    def _update_repository(self, owner: str, repo: str, cache_path: Path, branch: Optional[str] = None) -> None:
         """
         Update an existing cached repository.
 
+        The origin is first reset to the public clone URL, which also removes the token that
+        cocode versions before this fix stored in the origin URL of every cached clone.
+
         Args:
+            owner: Repository owner
+            repo: Repository name
             cache_path: Path to the cached repository
             branch: Optional branch to checkout
 
@@ -212,17 +258,27 @@ class GitHubRepoManager:
             GitHubRepoManagerError: If update fails
         """
         log.info(f"Updating cached repository at {cache_path}")
+        env = self._git_env()
 
         try:
+            # Reset the origin to the credential-free URL
+            subprocess.run(
+                ["git", "remote", "set-url", "origin", self._get_clone_url(owner, repo)],
+                cwd=cache_path,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
             # Fetch latest changes
-            subprocess.run(["git", "fetch", "origin"], cwd=cache_path, capture_output=True, text=True, check=True)
+            subprocess.run(["git", "fetch", "origin"], cwd=cache_path, capture_output=True, text=True, check=True, env=env)
 
             # Checkout specific branch if requested
             if branch:
                 subprocess.run(["git", "checkout", branch], cwd=cache_path, capture_output=True, text=True, check=True)
 
             # Pull latest changes
-            subprocess.run(["git", "pull"], cwd=cache_path, capture_output=True, text=True, check=True)
+            subprocess.run(["git", "pull"], cwd=cache_path, capture_output=True, text=True, check=True, env=env)
 
             log.info(f"Successfully updated repository at {cache_path}")
 
@@ -274,7 +330,7 @@ class GitHubRepoManager:
         else:
             # Repository exists, update it
             try:
-                self._update_repository(cache_path, branch)
+                self._update_repository(owner, repo, cache_path, branch)
             except GitHubRepoManagerError:
                 # If update fails, try a fresh clone
                 log.warning(f"Update failed, attempting fresh clone of {owner}/{repo}")

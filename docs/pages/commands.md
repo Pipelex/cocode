@@ -110,6 +110,8 @@ Detect critical inconsistencies between documentation and actual codebase that c
 
 GitHub repository management commands.
 
+The commands that take a repository path also accept a GitHub repository, which cocode clones into `~/.cocode/cache/repos/`. For a private repository it authenticates with `GITHUB_PAT`, or with the GitHub CLI's token when that variable is unset. The token reaches git only as an `Authorization` header for `https://github.com/`, passed through git's `GIT_CONFIG_*` environment variables: it never appears in the clone URL, in the command line of the `git` process, in an error message or in the clone's `.git/config`. Updating a cached clone also resets its origin to the public URL, which removes the token that earlier cocode versions stored there.
+
 ### github auth
 
 Check GitHub authentication status.
