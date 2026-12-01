@@ -6,6 +6,7 @@ Mark as slow or skip in CI if needed.
 """
 
 import os
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -93,16 +94,19 @@ class TestGitHubIntegration:
         manager = GitHubRepoManager()
 
         repo_path = manager.get_local_repo_path("jazzband/pip-tools", temp_dir=True, shallow=True)
+        try:
+            # Verify it's in a temporary location (not in cache)
+            # Check for common temp directory patterns across different OS
+            temp_indicators = ["/tmp", "temp", "/var/folders", "\\temp\\", "AppData\\Local\\Temp"]
+            assert any(indicator in repo_path.lower() for indicator in temp_indicators)
 
-        # Verify it's in a temporary location (not in cache)
-        # Check for common temp directory patterns across different OS
-        temp_indicators = ["/tmp", "temp", "/var/folders", "\\temp\\", "AppData\\Local\\Temp"]
-        assert any(indicator in repo_path.lower() for indicator in temp_indicators)
-
-        # Verify the repository exists and is valid
-        assert os.path.exists(repo_path)
-        git_dir = Path(repo_path) / ".git"
-        assert git_dir.exists()
+            # Verify the repository exists and is valid
+            assert os.path.exists(repo_path)
+            git_dir = Path(repo_path) / ".git"
+            assert git_dir.exists()
+        finally:
+            # The clone's .git/config can hold the token its URL carried, so never leave it behind
+            shutil.rmtree(repo_path, ignore_errors=True)
 
     def test_branch_specification(self):
         """Test cloning specific branches."""

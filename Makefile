@@ -24,9 +24,10 @@ UV_MIN_VERSION = $(shell grep -m1 'required-version' pyproject.toml | sed -E 's/
 # dry_runnable, and the output-writing and hosted-API tests never run.
 USUAL_PYTEST_MARKER_EXPR := (dry_runnable or not (inference or llm or img_gen or extract)) and not (needs_output or pipelex_api)
 USUAL_PYTEST_MARKERS := "$(USUAL_PYTEST_MARKER_EXPR)"
-# CI's selection is the local one without the tests marked gha_disabled, which CI cannot run: each stays a focused
-# local run for whoever changes the code it covers.
+# CI's selection is the local one without the tests marked gha_disabled, which CI cannot run.
 GHA_PYTEST_MARKERS := "($(USUAL_PYTEST_MARKER_EXPR)) and not gha_disabled"
+# make local-test runs exactly what CI leaves out of the local selection: its tests marked gha_disabled.
+LOCAL_PYTEST_MARKERS := "($(USUAL_PYTEST_MARKER_EXPR)) and gha_disabled"
 
 define PRINT_TITLE
     $(eval PROJECT_PART := [$(PROJECT_NAME)])
@@ -76,6 +77,7 @@ make merge-check-pyright	  - Run pyright merge check without updating files
 make v                        - Shorthand -> validate
 make codex-tests              - Run tests for Codex (exit on first failure) (no inference, no codex_disabled)
 make gha-tests                - Run the CI tests: agent-test's selection without inference, minus gha_disabled (exit on first failure)
+make local-test               - Run the tests CI skips (agent-test's selection marked gha_disabled), without inference
 make test                     - Run unit tests, booting Pipelex with inference (needs OPENAI_API_KEY, calls no model)
 make agent-test               - Run unit tests without inference, silent on success, output on failure (for AI agents)
 make test-with-prints         - Run tests with prints, booting Pipelex with inference like make test
@@ -109,7 +111,7 @@ export HELP
 	cleanderived cleanenv cleanlibraries cleanresults cr cleanall \
 	test t test-quiet tq test-with-prints tp test-inference ti \
 	agent-test agent-check \
-	codex-tests gha-tests \
+	codex-tests gha-tests local-test \
 	run-all-tests run-manual-trigger-gha-tests run-gha_disabled-tests \
 	validate v check c cc \
 	merge-check-ruff-lint merge-check-ruff-format merge-check-mypy merge-check-pyright \
@@ -233,6 +235,11 @@ gha-tests: env
 	$(call PRINT_TITLE,"Unit testing for github actions")
 	@echo "• Running unit tests for github actions (dry-running the dry_runnable inference tests, excluding gha_disabled)"
 	$(VENV_PYTEST) --disable-inference --exitfirst --quiet -m $(GHA_PYTEST_MARKERS) || [ $$? = 5 ]
+
+local-test: env
+	$(call PRINT_TITLE,"Running the tests CI skips")
+	@echo "• Running agent-test's selection marked gha_disabled, without inference (a test lacking its credential skips)"
+	GIT_TERMINAL_PROMPT=0 $(VENV_PYTEST) --disable-inference --quiet -o log_level=WARNING --tb=short -m $(LOCAL_PYTEST_MARKERS) || [ $$? = 5 ]
 
 run-all-tests: env
 	$(call PRINT_TITLE,"Running all unit tests")
