@@ -23,6 +23,19 @@ _GITHUB_CREDENTIAL_HELPER_KEY = "credential.https://github.com.helper"
 _GITHUB_CREDENTIAL_HELPER = '!f() { test "$1" = get && echo username=x-access-token && echo "password=$COCODE_GITHUB_TOKEN"; }; f'
 _GITHUB_TOKEN_ENV_VAR = "COCODE_GITHUB_TOKEN"
 
+# Variables that point git at a repository other than the one its working directory is in, such as those a
+# git hook inherits. cocode drops them so that a command meant for a cached clone can only act on that clone.
+_REPOSITORY_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+)
+
 # An origin URL carrying credentials, as cocode stored them in cached clones before it stopped doing so.
 _CREDENTIALED_GITHUB_URL = re.compile(r"^https?://[^/@]+@github\.com/(?P<path>.+)$")
 
@@ -180,7 +193,44 @@ class GitHubRepoManager:
         """
         return f"https://github.com/{owner}/{repo}.git"
 
-    def _git_command(self, args: List[str], clone_url: str) -> Tuple[List[str], Dict[str, str]]:
+    @staticmethod
+    def _base_git_env() -> Dict[str, str]:
+        """
+        Build the environment every git command cocode runs starts from.
+
+        Git never prompts, neither on the terminal nor through an askpass program, so a missing or
+        rejected credential fails the command instead of hanging it. The variables that would point git
+        at another repository are dropped, and so is any token a parent process left in
+        `COCODE_GITHUB_TOKEN`.
+
+        Returns:
+            The environment to pass to `subprocess.run`
+        """
+        env = {key: value for key, value in os.environ.items() if key not in _REPOSITORY_ENV_VARS}
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        # An empty GIT_ASKPASS also stops git from falling back to core.askPass and SSH_ASKPASS
+        env["GIT_ASKPASS"] = ""
+        env.pop(_GITHUB_TOKEN_ENV_VAR, None)
+        return env
+
+    @staticmethod
+    def _repository_options(repo_path: Optional[Path]) -> List[str]:
+        """
+        Pin a git command to one clone, so that git neither searches the parent directories for a
+        repository when the clone is missing or broken nor follows an inherited `GIT_DIR`: the command
+        fails instead of acting on another repository.
+
+        Args:
+            repo_path: The clone's working tree, or None for a command that acts on no clone
+
+        Returns:
+            The options to put after `git`
+        """
+        if repo_path is None:
+            return []
+        return [f"--git-dir={repo_path / '.git'}", f"--work-tree={repo_path}"]
+
+    def _git_command(self, args: List[str], clone_url: str, repo_path: Optional[Path] = None) -> Tuple[List[str], Dict[str, str]]:
         """
         Build a git command that talks to GitHub, and the environment to run it in.
 
@@ -194,26 +244,23 @@ class GitHubRepoManager:
         GitHub URLs, such as one to SSH, from taking the command away from the token. `git -c` works on
         every git version cocode can meet, unlike the `GIT_CONFIG_COUNT` variables, which need git 2.31.
 
-        Git never prompts, neither on the terminal nor through an askpass program, so a missing or
-        rejected token fails the command instead of hanging it. Without a token, the user's own
-        configuration applies unchanged.
+        The environment is `_base_git_env`'s, and a command on an existing clone is pinned to it by
+        `_repository_options`. Without a token, the user's own configuration applies unchanged.
 
         Args:
             args: The git subcommand and its arguments, such as `["clone", url, path]`
             clone_url: The public clone URL the command talks to
+            repo_path: The cached clone the command acts on, or None for a clone
 
         Returns:
             The command and the environment to pass to `subprocess.run`
         """
-        env = dict(os.environ)
-        env["GIT_TERMINAL_PROMPT"] = "0"
-        # An empty GIT_ASKPASS also stops git from falling back to core.askPass and SSH_ASKPASS
-        env["GIT_ASKPASS"] = ""
+        env = self._base_git_env()
+        git = ["git", *self._repository_options(repo_path)]
 
         token = self._get_github_token()
         if not token:
-            env.pop(_GITHUB_TOKEN_ENV_VAR, None)
-            return ["git", *args], env
+            return [*git, *args], env
 
         env[_GITHUB_TOKEN_ENV_VAR] = token
         config = [
@@ -222,7 +269,7 @@ class GitHubRepoManager:
             f"url.{clone_url}.insteadOf={clone_url}",
         ]
         options = [option for entry in config for option in ("-c", entry)]
-        return ["git", *options, *args], env
+        return [*git, *options, *args], env
 
     def _scrub_cached_credentials(self) -> None:
         """
@@ -240,11 +287,12 @@ class GitHubRepoManager:
                 continue
             try:
                 result = subprocess.run(
-                    ["git", "config", "--get", "remote.origin.url"],
+                    ["git", *self._repository_options(repo_dir), "config", "--get", "remote.origin.url"],
                     cwd=repo_dir,
                     capture_output=True,
                     text=True,
                     check=True,
+                    env=self._base_git_env(),
                 )
             except subprocess.CalledProcessError:
                 continue
@@ -253,11 +301,12 @@ class GitHubRepoManager:
                 continue
             try:
                 subprocess.run(
-                    ["git", "remote", "set-url", "origin", f"https://github.com/{match.group('path')}"],
+                    ["git", *self._repository_options(repo_dir), "remote", "set-url", "origin", f"https://github.com/{match.group('path')}"],
                     cwd=repo_dir,
                     capture_output=True,
                     text=True,
                     check=True,
+                    env=self._base_git_env(),
                 )
                 log.info(f"Removed stored credentials from the origin of cached repository {repo_dir.name}")
             except subprocess.CalledProcessError:
@@ -326,24 +375,25 @@ class GitHubRepoManager:
         try:
             # Reset the origin to the credential-free URL
             subprocess.run(
-                ["git", "remote", "set-url", "origin", clone_url],
+                ["git", *self._repository_options(cache_path), "remote", "set-url", "origin", clone_url],
                 cwd=cache_path,
                 capture_output=True,
                 text=True,
                 check=True,
+                env=self._base_git_env(),
             )
 
             # Fetch latest changes
-            cmd, env = self._git_command(["fetch", "origin"], clone_url)
+            cmd, env = self._git_command(["fetch", "origin"], clone_url, cache_path)
             subprocess.run(cmd, cwd=cache_path, capture_output=True, text=True, check=True, env=env)
 
             # Checkout specific branch if requested; a Git LFS filter may download through it
             if branch:
-                cmd, env = self._git_command(["checkout", branch], clone_url)
+                cmd, env = self._git_command(["checkout", branch], clone_url, cache_path)
                 subprocess.run(cmd, cwd=cache_path, capture_output=True, text=True, check=True, env=env)
 
             # Pull latest changes
-            cmd, env = self._git_command(["pull"], clone_url)
+            cmd, env = self._git_command(["pull"], clone_url, cache_path)
             subprocess.run(cmd, cwd=cache_path, capture_output=True, text=True, check=True, env=env)
 
             log.info(f"Successfully updated repository at {cache_path}")

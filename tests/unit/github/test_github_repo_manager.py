@@ -330,13 +330,70 @@ class TestGitHubRepoManager:
         GitHubRepoManager(cache_dir=str(tmp_path))._scrub_cached_credentials()  # pyright: ignore[reportPrivateUsage]
 
         def origin(name: str) -> str:
-            result = subprocess.run(["git", "remote", "get-url", "origin"], cwd=tmp_path / name, capture_output=True, text=True, check=True)
+            # The stored value, which no insteadOf rule of the developer's rewrites
+            result = subprocess.run(["git", "config", "--get", "remote.origin.url"], cwd=tmp_path / name, capture_output=True, text=True, check=True)
             return result.stdout.strip()
 
         assert origin("owner_repo") == "https://github.com/owner/repo.git"
         assert origin("other_thing") == "https://github.com/other/thing.git"
         assert origin("clean_repo") == "https://github.com/clean/repo.git"
         assert origin("elsewhere_repo") == "https://user@example.com/elsewhere/repo.git"
+
+    @staticmethod
+    def _make_parent_repo(path: Path, origin: str) -> None:
+        subprocess.run(["git", "init", "-q", str(path)], check=True)
+        subprocess.run(["git", "remote", "add", "origin", origin], cwd=path, check=True)
+
+    @staticmethod
+    def _stored_origin(path: Path) -> str:
+        result = subprocess.run(
+            ["git", f"--git-dir={path / '.git'}", "config", "--get", "remote.origin.url"], capture_output=True, text=True, check=True
+        )
+        return result.stdout.strip()
+
+    @pytest.mark.parametrize("broken_git_dir", [False, True])
+    def test_update_of_a_broken_clone_leaves_an_enclosing_repo_alone(
+        self, mocker: MockerFixture, tmp_path: Path, suppress_error_logs: None, broken_git_dir: bool
+    ) -> None:
+        """A cached folder that is not a valid clone fails the update instead of rewriting a repository above it."""
+        mocker.patch.object(GitHubRepoManager, "_get_github_token", return_value=None)
+        self._make_parent_repo(tmp_path, "git@myhost:me/dotfiles.git")
+        cache_path = tmp_path / "cache" / "owner_repo"
+        cache_path.mkdir(parents=True)
+        if broken_git_dir:
+            (cache_path / ".git").mkdir()
+
+        with pytest.raises(GitHubRepoManagerError):
+            GitHubRepoManager(cache_dir=str(tmp_path / "cache"))._update_repository("owner", "repo", cache_path)  # pyright: ignore[reportPrivateUsage]
+
+        assert self._stored_origin(tmp_path) == "git@myhost:me/dotfiles.git"
+
+    def test_scrub_leaves_an_enclosing_repo_alone(self, tmp_path: Path) -> None:
+        """A cached folder whose .git is not a repository does not lead the sweep to a repository above it."""
+        self._make_parent_repo(tmp_path, "https://SECRET@github.com/me/dotfiles.git")
+        (tmp_path / "cache" / "owner_repo" / ".git").mkdir(parents=True)
+
+        GitHubRepoManager(cache_dir=str(tmp_path / "cache"))._scrub_cached_credentials()  # pyright: ignore[reportPrivateUsage]
+
+        assert self._stored_origin(tmp_path) == "https://SECRET@github.com/me/dotfiles.git"
+
+    def test_inherited_git_dir_does_not_redirect_commands(self, mocker: MockerFixture, tmp_path: Path) -> None:
+        """An inherited GIT_DIR, as a git hook has, does not point the sweep or the update at another repository."""
+        mocker.patch.object(GitHubRepoManager, "_get_github_token", return_value=None)
+        unrelated = tmp_path / "unrelated"
+        self._make_parent_repo(unrelated, "https://SECRET@github.com/me/unrelated.git")
+        cache_dir = tmp_path / "cache"
+        self._make_parent_repo(cache_dir / "owner_repo", "https://LEGACY@github.com/owner/repo.git")
+        mocker.patch.dict(os.environ, {"GIT_DIR": str(unrelated / ".git")})
+
+        manager = GitHubRepoManager(cache_dir=str(cache_dir))
+        manager._scrub_cached_credentials()  # pyright: ignore[reportPrivateUsage]
+        cmd, env = manager._git_command(["config", "--get", "remote.origin.url"], "https://github.com/owner/repo.git", cache_dir / "owner_repo")  # pyright: ignore[reportPrivateUsage]
+        read = subprocess.run(cmd, capture_output=True, text=True, check=True, env=env)
+
+        assert "GIT_DIR" not in env
+        assert read.stdout.strip() == "https://github.com/owner/repo.git"
+        assert self._stored_origin(unrelated) == "https://SECRET@github.com/me/unrelated.git"
 
     def test_update_repository_success(self, mocker: MockerFixture) -> None:
         """Test successful repository update."""
@@ -351,12 +408,13 @@ class TestGitHubRepoManager:
 
             manager._update_repository("owner", "repo", cache_path)  # pyright: ignore[reportPrivateUsage]
 
-            # Verify git commands were called: set-url, fetch and pull
+            # Verify git commands were called, each pinned to the clone: set-url, fetch and pull
+            pinned = ["git", f"--git-dir={cache_path / '.git'}", f"--work-tree={cache_path}"]
             commands = [call[0][0] for call in mock_run.call_args_list]
             assert commands == [
-                ["git", "remote", "set-url", "origin", "https://github.com/owner/repo.git"],
-                ["git", "fetch", "origin"],
-                ["git", "pull"],
+                [*pinned, "remote", "set-url", "origin", "https://github.com/owner/repo.git"],
+                [*pinned, "fetch", "origin"],
+                [*pinned, "pull"],
             ]
 
     def test_update_repository_scrubs_token_from_legacy_clone(self, mocker: MockerFixture) -> None:
@@ -376,7 +434,7 @@ class TestGitHubRepoManager:
 
             def run_locally(cmd: list[str], **kwargs: object) -> object:
                 # Let the local set-url run, stop the network commands
-                if cmd[:3] == ["git", "remote", "set-url"]:
+                if "set-url" in cmd:
                     return real_run(cmd, cwd=cache_path, capture_output=True, text=True, check=True)
                 return mocker.MagicMock(returncode=0)
 
