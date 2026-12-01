@@ -28,11 +28,16 @@ make cleanderived
 
 ### Running Tests
 
-`make agent-test` runs the test suite and is **critical at the end of a coding session** to verify everything is good before wrapping up. It is silent on success and only prints output on failure.
+In this public repository an agent does not run the full test suite locally (`make test`, `make agent-test`, `make run-all-tests`). The pull request's CI runs it: push the branch, open the pull request as a draft, and the green CI on that draft is the validation for the landing. `tests-check.yml` runs `make gha-tests` on every supported Python, which is `make agent-test`'s selection without inference (the `dry_runnable` inference tests dry-run, with no provider key) minus the tests marked `gha_disabled`.
+
+Locally, run `make agent-check` before every push, and a focused run of the tests you are writing or debugging:
 
 ```bash
-make agent-test
-# If `make` is unavailable, look up the "agent-test" target in the Makefile and run it manually.
+.venv/bin/pytest --disable-inference -x -q tests/path/to/test_module.py
+.venv/bin/pytest --disable-inference -x -q -m dry_runnable tests/integration/test_hello_world.py
+make t TEST=TestClassName   # boots Pipelex with inference, so it needs OPENAI_API_KEY
 ```
 
-During local development it's fine to run only the tests relevant to your changes — e.g. `make t TEST=TestClassName` or `.venv/bin/pytest -x -q tests/path/to/test_module.py`.
+The default marker filter in `pyproject.toml` deselects every inference test, so a `dry_runnable` one runs only when `-m` selects it, as the second line does.
+
+The tests marked `gha_disabled` (the GitHub integration tests in `tests/integration/test_github_integration.py` and `tests/integration/test_github_wrapper_integration.py`) never run in CI. Whoever changes the code they cover runs them as a focused local run, for example `.venv/bin/pytest --disable-inference -x -q -m gha_disabled tests/integration/test_github_integration.py`.
