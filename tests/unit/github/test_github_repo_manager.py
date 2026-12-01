@@ -155,7 +155,6 @@ class TestGitHubRepoManager:
         assert "https://github.com/owner/repo.git" in args
         env = mock_run.call_args.kwargs["env"]
         assert env["COCODE_GITHUB_TOKEN"] == "SECRET_TOKEN"
-        assert not any("SECRET_TOKEN" in value for key, value in env.items() if key.startswith("GIT_CONFIG_"))
 
     def test_clone_repository_failure(self, mocker: MockerFixture, suppress_error_logs: None) -> None:
         """Test repository cloning failure handling."""
@@ -225,77 +224,119 @@ class TestGitHubRepoManager:
 
         assert GitHubRepoManager._get_github_token() is None  # pyright: ignore[reportPrivateUsage]
 
-    def test_git_env_without_token(self, mocker: MockerFixture) -> None:
-        """Without a token, git gets no helper and is told never to prompt, on the terminal or through askpass."""
+    def test_git_command_without_token(self, mocker: MockerFixture) -> None:
+        """Without a token, the command is plain and git is told never to prompt, on the terminal or through askpass."""
         mocker.patch.object(GitHubRepoManager, "_get_github_token", return_value=None)
-        mocker.patch.dict(os.environ, {"GIT_ASKPASS": "/usr/bin/some-askpass"})
-        os.environ.pop("GIT_CONFIG_COUNT", None)
+        mocker.patch.dict(os.environ, {"GIT_ASKPASS": "/usr/bin/some-askpass", "COCODE_GITHUB_TOKEN": "leftover"})
 
-        env = GitHubRepoManager()._git_env()  # pyright: ignore[reportPrivateUsage]
+        cmd, env = GitHubRepoManager()._git_command(["fetch", "origin"], "https://github.com/owner/repo.git")  # pyright: ignore[reportPrivateUsage]
 
+        assert cmd == ["git", "fetch", "origin"]
         assert env["GIT_TERMINAL_PROMPT"] == "0"
         assert env["GIT_ASKPASS"] == ""
-        assert "GIT_CONFIG_COUNT" not in env
         assert "COCODE_GITHUB_TOKEN" not in env
 
-    def test_git_env_appends_to_existing_git_config_entries(self, mocker: MockerFixture) -> None:
-        """GIT_CONFIG_* entries already in the environment are kept, and the helper entries are added after them."""
-        mocker.patch.object(GitHubRepoManager, "_get_github_token", return_value="test_token")
-        mocker.patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.quotePath", "GIT_CONFIG_VALUE_0": "false"})
+    def test_git_command_with_token_names_the_variable_only(self, mocker: MockerFixture) -> None:
+        """With a token, the configuration goes before the subcommand and argv names the variable, never the token."""
+        mocker.patch.object(GitHubRepoManager, "_get_github_token", return_value="SECRET_TOKEN")
+        url = "https://github.com/owner/repo.git"
 
-        env = GitHubRepoManager()._git_env()  # pyright: ignore[reportPrivateUsage]
+        cmd, env = GitHubRepoManager()._git_command(["fetch", "origin"], url)  # pyright: ignore[reportPrivateUsage]
 
-        assert env["GIT_CONFIG_COUNT"] == "3"
-        assert env["GIT_CONFIG_KEY_0"] == "core.quotePath"
-        assert env["GIT_CONFIG_KEY_1"] == "credential.https://github.com.helper"
-        assert env["GIT_CONFIG_VALUE_1"] == ""
-        assert env["GIT_CONFIG_KEY_2"] == "credential.https://github.com.helper"
+        assert cmd[0] == "git"
+        assert cmd[-2:] == ["fetch", "origin"]
+        assert cmd[1:-2:2] == ["-c", "-c", "-c"]
+        assert cmd[2] == "credential.https://github.com.helper="
+        assert cmd[4].startswith("credential.https://github.com.helper=!")
+        assert cmd[6] == f"url.{url}.insteadOf={url}"
+        assert not any("SECRET_TOKEN" in arg for arg in cmd)
+        assert env["COCODE_GITHUB_TOKEN"] == "SECRET_TOKEN"
 
     @staticmethod
-    def _isolated_git_env(env: dict[str, str], home: Path) -> dict[str, str]:
-        """Point git at a scratch home and a scratch global config, away from this machine's own."""
+    def _isolated_git_env(env: dict[str, str], home: Path, extra_config: str = "") -> dict[str, str]:
+        """Point git at a scratch home and a scratch global config with a logging helper, away from this machine's own."""
         global_config = home / "gitconfig"
         user_helper_log = home / "user-helper.log"
         user_helper = home / "user-helper.sh"
         user_helper.write_text(f'#!/bin/sh\necho "$1" >> "{user_helper_log}"\necho username=saveduser\necho password=savedpassword\n')
         user_helper.chmod(0o755)
-        global_config.write_text(f"[credential]\n\thelper = {user_helper}\n")
+        global_config.write_text(f"[credential]\n\thelper = {user_helper}\n{extra_config}")
         return {**env, "HOME": str(home), "GIT_CONFIG_GLOBAL": str(global_config), "GIT_CONFIG_NOSYSTEM": "1"}
 
-    def test_git_env_answers_github_credentials_with_the_token(self, mocker: MockerFixture, tmp_path: Path) -> None:
+    def test_git_command_answers_github_credentials_with_the_token(self, mocker: MockerFixture, tmp_path: Path) -> None:
         """The installed git gets the token from cocode's helper for github.com, and never asks the user's own helper."""
         mocker.patch.object(GitHubRepoManager, "_get_github_token", return_value="test_token")
-        env = self._isolated_git_env(GitHubRepoManager()._git_env(), tmp_path)  # pyright: ignore[reportPrivateUsage]
+        cmd, env = GitHubRepoManager()._git_command(["credential", "fill"], "https://github.com/owner/repo.git")  # pyright: ignore[reportPrivateUsage]
 
         result = subprocess.run(
-            ["git", "credential", "fill"],
+            cmd,
             input="protocol=https\nhost=github.com\npath=owner/repo.git\n\n",
             capture_output=True,
             text=True,
             check=True,
-            env=env,
+            env=self._isolated_git_env(env, tmp_path),
         )
 
         assert "username=x-access-token" in result.stdout
         assert "password=test_token" in result.stdout
         assert not (tmp_path / "user-helper.log").exists()
 
-    def test_git_env_keeps_user_helper_for_other_hosts(self, mocker: MockerFixture, tmp_path: Path) -> None:
+    def test_git_command_keeps_user_helper_for_other_hosts(self, mocker: MockerFixture, tmp_path: Path) -> None:
         """cocode's helper and the reset that precedes it apply to github.com alone."""
         mocker.patch.object(GitHubRepoManager, "_get_github_token", return_value="test_token")
-        env = self._isolated_git_env(GitHubRepoManager()._git_env(), tmp_path)  # pyright: ignore[reportPrivateUsage]
+        cmd, env = GitHubRepoManager()._git_command(["credential", "fill"], "https://github.com/owner/repo.git")  # pyright: ignore[reportPrivateUsage]
 
         result = subprocess.run(
-            ["git", "credential", "fill"],
+            cmd,
             input="protocol=https\nhost=example.com\n\n",
             capture_output=True,
             text=True,
             check=True,
-            env=env,
+            env=self._isolated_git_env(env, tmp_path),
         )
 
         assert "password=savedpassword" in result.stdout
         assert "test_token" not in result.stdout
+
+    def test_git_command_with_token_overrides_a_rewrite_to_ssh(self, mocker: MockerFixture, tmp_path: Path) -> None:
+        """A user's rewrite of GitHub URLs to SSH does not take a command that has a token away from HTTPS."""
+        url = "https://github.com/owner/repo.git"
+        rewrite = '[url "git@github.com:"]\n\tinsteadOf = https://github.com/\n'
+
+        mocker.patch.object(GitHubRepoManager, "_get_github_token", return_value="test_token")
+        cmd, env = GitHubRepoManager()._git_command(["ls-remote", "--get-url", url], url)  # pyright: ignore[reportPrivateUsage]
+        with_token = subprocess.run(cmd, capture_output=True, text=True, check=True, env=self._isolated_git_env(env, tmp_path, rewrite))
+
+        mocker.patch.object(GitHubRepoManager, "_get_github_token", return_value=None)
+        cmd, env = GitHubRepoManager()._git_command(["ls-remote", "--get-url", url], url)  # pyright: ignore[reportPrivateUsage]
+        without_token = subprocess.run(cmd, capture_output=True, text=True, check=True, env=self._isolated_git_env(env, tmp_path, rewrite))
+
+        assert with_token.stdout.strip() == url
+        assert without_token.stdout.strip() == "git@github.com:owner/repo.git"
+
+    def test_scrub_cached_credentials_cleans_every_cached_clone(self, tmp_path: Path) -> None:
+        """Every cached clone whose origin carries credentials loses them, and other origins are left alone."""
+        origins = {
+            "owner_repo": "https://LEGACY_TOKEN@github.com/owner/repo.git",
+            "other_thing": "https://x-access-token:LEGACY_TOKEN@github.com/other/thing.git",
+            "clean_repo": "https://github.com/clean/repo.git",
+            "elsewhere_repo": "https://user@example.com/elsewhere/repo.git",
+        }
+        for name, url in origins.items():
+            subprocess.run(["git", "init", "-q", str(tmp_path / name)], check=True)
+            subprocess.run(["git", "remote", "add", "origin", url], cwd=tmp_path / name, check=True)
+        (tmp_path / "not_a_clone").mkdir()
+
+        GitHubRepoManager(cache_dir=str(tmp_path))._scrub_cached_credentials()  # pyright: ignore[reportPrivateUsage]
+
+        def origin(name: str) -> str:
+            result = subprocess.run(["git", "remote", "get-url", "origin"], cwd=tmp_path / name, capture_output=True, text=True, check=True)
+            return result.stdout.strip()
+
+        assert origin("owner_repo") == "https://github.com/owner/repo.git"
+        assert origin("other_thing") == "https://github.com/other/thing.git"
+        assert origin("clean_repo") == "https://github.com/clean/repo.git"
+        assert origin("elsewhere_repo") == "https://user@example.com/elsewhere/repo.git"
 
     def test_update_repository_success(self, mocker: MockerFixture) -> None:
         """Test successful repository update."""

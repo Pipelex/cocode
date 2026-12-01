@@ -17,9 +17,14 @@ from pipelex.system.environment import get_optional_env
 from .github_wrapper import GithubWrapper
 
 # The credential helper cocode gives git for https://github.com. It answers `get` with the token held in
-# COCODE_GITHUB_TOKEN, so the token never appears in argv or in a stored git configuration.
+# the COCODE_GITHUB_TOKEN environment variable, so the helper names the variable and never the token, and
+# the token appears neither in argv nor in a stored git configuration.
 _GITHUB_CREDENTIAL_HELPER_KEY = "credential.https://github.com.helper"
 _GITHUB_CREDENTIAL_HELPER = '!f() { test "$1" = get && echo username=x-access-token && echo "password=$COCODE_GITHUB_TOKEN"; }; f'
+_GITHUB_TOKEN_ENV_VAR = "COCODE_GITHUB_TOKEN"
+
+# An origin URL carrying credentials, as cocode stored them in cached clones before it stopped doing so.
+_CREDENTIALED_GITHUB_URL = re.compile(r"^https?://[^/@]+@github\.com/(?P<path>.+)$")
 
 
 class GitHubRepoManagerError(Exception):
@@ -46,6 +51,7 @@ class GitHubRepoManager:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.github_wrapper = GithubWrapper()
+        self._cache_scrubbed = False
 
     @staticmethod
     def is_github_url(url_or_path: str) -> bool:
@@ -163,7 +169,7 @@ class GitHubRepoManager:
 
         The URL never carries credentials, because git stores the clone URL in the clone's
         `.git/config` and a failed command shows its argv. Authentication goes through the
-        environment built by `_git_env` instead.
+        configuration and environment built by `_git_command` instead.
 
         Args:
             owner: Repository owner
@@ -174,24 +180,30 @@ class GitHubRepoManager:
         """
         return f"https://github.com/{owner}/{repo}.git"
 
-    def _git_env(self) -> Dict[str, str]:
+    def _git_command(self, args: List[str], clone_url: str) -> Tuple[List[str], Dict[str, str]]:
         """
-        Build the environment for a git command that talks to GitHub.
+        Build a git command that talks to GitHub, and the environment to run it in.
 
         When a token is available, it reaches git through a credential helper configured for
-        `https://github.com` alone, which reads the token from the `COCODE_GITHUB_TOKEN` variable.
-        The helper is configured through the `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>`
-        variables, after any such entries already in the environment, so the token appears neither in
-        the command's argv nor in any stored git configuration. An empty helper entry comes first, which
-        keeps the user's own credential helpers out of these commands: a rejected token cannot make git
-        erase a login they saved. Git asks for credentials only when GitHub requires them, so a public
-        repository still clones when the token is stale.
+        `https://github.com` alone with `git -c`, which reads the token from the `COCODE_GITHUB_TOKEN`
+        variable: argv names the variable and never the token, and nothing is stored in any git
+        configuration. An empty helper entry comes first, which keeps the user's own credential helpers
+        out of these commands, so a rejected token cannot make git erase a login they saved. Git asks
+        for credentials only when GitHub requires them, so a public repository still clones when the
+        token is stale. An identity `insteadOf` rule for the exact clone URL keeps a user's rewrite of
+        GitHub URLs, such as one to SSH, from taking the command away from the token. `git -c` works on
+        every git version cocode can meet, unlike the `GIT_CONFIG_COUNT` variables, which need git 2.31.
 
         Git never prompts, neither on the terminal nor through an askpass program, so a missing or
-        rejected token fails the command instead of hanging it.
+        rejected token fails the command instead of hanging it. Without a token, the user's own
+        configuration applies unchanged.
+
+        Args:
+            args: The git subcommand and its arguments, such as `["clone", url, path]`
+            clone_url: The public clone URL the command talks to
 
         Returns:
-            The environment to pass to `subprocess.run`
+            The command and the environment to pass to `subprocess.run`
         """
         env = dict(os.environ)
         env["GIT_TERMINAL_PROMPT"] = "0"
@@ -200,22 +212,56 @@ class GitHubRepoManager:
 
         token = self._get_github_token()
         if not token:
-            return env
+            env.pop(_GITHUB_TOKEN_ENV_VAR, None)
+            return ["git", *args], env
 
-        try:
-            index = int(env.get("GIT_CONFIG_COUNT", "0"))
-        except ValueError:
-            index = 0
-        env["COCODE_GITHUB_TOKEN"] = token
-        entries = [
-            (_GITHUB_CREDENTIAL_HELPER_KEY, ""),
-            (_GITHUB_CREDENTIAL_HELPER_KEY, _GITHUB_CREDENTIAL_HELPER),
+        env[_GITHUB_TOKEN_ENV_VAR] = token
+        config = [
+            f"{_GITHUB_CREDENTIAL_HELPER_KEY}=",
+            f"{_GITHUB_CREDENTIAL_HELPER_KEY}={_GITHUB_CREDENTIAL_HELPER}",
+            f"url.{clone_url}.insteadOf={clone_url}",
         ]
-        for offset, (key, value) in enumerate(entries):
-            env[f"GIT_CONFIG_KEY_{index + offset}"] = key
-            env[f"GIT_CONFIG_VALUE_{index + offset}"] = value
-        env["GIT_CONFIG_COUNT"] = str(index + len(entries))
-        return env
+        options = [option for entry in config for option in ("-c", entry)]
+        return ["git", *options, *args], env
+
+    def _scrub_cached_credentials(self) -> None:
+        """
+        Remove the credentials that earlier cocode versions stored in the origin URL of cached clones.
+
+        Runs once per manager, over every clone in the cache, and reads and writes only local git
+        configuration. A clone whose configuration cannot be read is left as it is.
+        """
+        if self._cache_scrubbed:
+            return
+        self._cache_scrubbed = True
+
+        for repo_dir in self.cache_dir.iterdir():
+            if not (repo_dir / ".git").is_dir():
+                continue
+            try:
+                result = subprocess.run(
+                    ["git", "config", "--get", "remote.origin.url"],
+                    cwd=repo_dir,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+            except subprocess.CalledProcessError:
+                continue
+            match = _CREDENTIALED_GITHUB_URL.match(result.stdout.strip())
+            if not match:
+                continue
+            try:
+                subprocess.run(
+                    ["git", "remote", "set-url", "origin", f"https://github.com/{match.group('path')}"],
+                    cwd=repo_dir,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                log.info(f"Removed stored credentials from the origin of cached repository {repo_dir.name}")
+            except subprocess.CalledProcessError:
+                log.warning(f"Could not remove stored credentials from the origin of cached repository {repo_dir.name}")
 
     def _clone_repository(self, owner: str, repo: str, branch: Optional[str], cache_path: Path, shallow: bool = True) -> None:
         """
@@ -232,18 +278,18 @@ class GitHubRepoManager:
             GitHubRepoManagerError: If cloning fails
         """
         clone_url = self._get_clone_url(owner, repo)
-        env = self._git_env()
 
-        # Prepare git clone command
-        cmd = ["git", "clone"]
+        # Prepare git clone arguments
+        args = ["clone"]
 
         if shallow:
-            cmd.append("--depth=1")
+            args.append("--depth=1")
 
         if branch:
-            cmd.extend(["--branch", branch])
+            args.extend(["--branch", branch])
 
-        cmd.extend([clone_url, str(cache_path)])
+        args.extend([clone_url, str(cache_path)])
+        cmd, env = self._git_command(args, clone_url)
 
         log.info(f"Cloning {owner}/{repo} to {cache_path}")
 
@@ -275,12 +321,12 @@ class GitHubRepoManager:
             GitHubRepoManagerError: If update fails
         """
         log.info(f"Updating cached repository at {cache_path}")
-        env = self._git_env()
+        clone_url = self._get_clone_url(owner, repo)
 
         try:
             # Reset the origin to the credential-free URL
             subprocess.run(
-                ["git", "remote", "set-url", "origin", self._get_clone_url(owner, repo)],
+                ["git", "remote", "set-url", "origin", clone_url],
                 cwd=cache_path,
                 capture_output=True,
                 text=True,
@@ -288,14 +334,17 @@ class GitHubRepoManager:
             )
 
             # Fetch latest changes
-            subprocess.run(["git", "fetch", "origin"], cwd=cache_path, capture_output=True, text=True, check=True, env=env)
+            cmd, env = self._git_command(["fetch", "origin"], clone_url)
+            subprocess.run(cmd, cwd=cache_path, capture_output=True, text=True, check=True, env=env)
 
-            # Checkout specific branch if requested
+            # Checkout specific branch if requested; a Git LFS filter may download through it
             if branch:
-                subprocess.run(["git", "checkout", branch], cwd=cache_path, capture_output=True, text=True, check=True)
+                cmd, env = self._git_command(["checkout", branch], clone_url)
+                subprocess.run(cmd, cwd=cache_path, capture_output=True, text=True, check=True, env=env)
 
             # Pull latest changes
-            subprocess.run(["git", "pull"], cwd=cache_path, capture_output=True, text=True, check=True, env=env)
+            cmd, env = self._git_command(["pull"], clone_url)
+            subprocess.run(cmd, cwd=cache_path, capture_output=True, text=True, check=True, env=env)
 
             log.info(f"Successfully updated repository at {cache_path}")
 
@@ -335,6 +384,7 @@ class GitHubRepoManager:
             return str(temp_path)
 
         cache_path = self._get_cache_path(owner, repo)
+        self._scrub_cached_credentials()
 
         # Check if we need to clone or update
         if force_refresh and cache_path.exists():
